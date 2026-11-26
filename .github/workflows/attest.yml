@@ -1,0 +1,63 @@
+name: Attest a release's archives
+
+# Runs in the public chloetech-ai/chloedb-releases. The source repository is
+# private, and GitHub's attestations need a public repository on this plan,
+# so the copy attests the files it holds: each archive of the release TAG
+# gets a Sigstore bundle (<archive>.sigstore.jsonl) uploaded beside it,
+# signed for this workflow on GitHub's runners. That says which bytes this
+# repository published under the tag, not how they were built.
+#
+#   gh workflow run attest.yml -R chloetech-ai/chloedb-releases -f tag=chloedb-server-v0.3.11
+#
+# chloetech-ai/chloedb keeps this file in .github/releases-copy/attest.yml
+# (copy it to the public repository's .github/workflows/ when it changes),
+# and its releases-mirror.yml starts it after each copy from 0.3.11, the
+# first release the source could not attest. Releases before that keep the
+# source's own bundles: running this on one replaces them with the copy's,
+# which installers check against the source's workflow, so it refuses to.
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "The release to attest, e.g. chloedb-server-v0.3.11"
+        required: true
+
+permissions:
+  contents: write
+  id-token: write
+  attestations: write
+
+jobs:
+  attest:
+    runs-on: ubuntu-latest
+    steps:
+      - name: download the archives
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ inputs.tag }}
+        run: |
+          case "$TAG" in
+            chloedb-server-v* | chloedb-py-v* | chloedb-js-v*) ;;
+            *) echo "::error::tag is chloedb-server-v, chloedb-py-v or chloedb-js-v and a version, not $TAG"; exit 1 ;;
+          esac
+          v=${TAG##*-v}
+          if [ "$(printf '%s\n%s\n' "$v" 0.3.11 | sort -V | head -n 1)" != 0.3.11 ]; then
+            echo "::error::$TAG is older than 0.3.11: its bundles are the source's own, which the installers check; not replacing them"
+            exit 1
+          fi
+          mkdir files
+          gh release download "$TAG" -R "$GITHUB_REPOSITORY" -D files -p '*.tar.gz' -p '*.tgz' -p '*.whl' -p '*.cdx.json'
+          ls -la files
+      - id: attest
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: files/*
+      - name: one bundle beside each archive
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ inputs.tag }}
+          BUNDLE: ${{ steps.attest.outputs.bundle-path }}
+        run: |
+          mkdir out
+          for f in files/*; do cp "$BUNDLE" "out/$(basename "$f").sigstore.jsonl"; done
+          gh release upload "$TAG" out/* -R "$GITHUB_REPOSITORY" --clobber
